@@ -1,0 +1,1 @@
+- [Secrets must be user-entered](secrets-user-entered.md) — agent can't silently reuse a secret value it already saw in code/context; user must retype it into requestSecrets form.

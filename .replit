@@ -11,6 +11,26 @@ env = { "CI" = "true" }
 [workflows]
 runButton = "Project"
 
+[[workflows.workflow]]
+name = "Project"
+mode = "parallel"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "workflow.run"
+args = "Telegram AutoPost Bot"
+
+[[workflows.workflow]]
+name = "Telegram AutoPost Bot"
+author = "agent"
+
+[[workflows.workflow.tasks]]
+task = "shell.exec"
+args = "cd telegram-autopost-bot && python3 autopost_userbot_v2.py"
+
+[workflows.workflow.metadata]
+outputType = "console"
+
 [agent]
 stack = "PNPM_WORKSPACE"
 expertMode = true
@@ -23,3 +43,7 @@ timeoutMs = 20000
 
 [userenv.shared]
 NIXPACKS_PROVIDER = "python"
+
+[nix]
+channel = "stable-25_05"
+packages = ["openssl"]

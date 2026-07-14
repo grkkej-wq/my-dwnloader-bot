@@ -26,6 +26,7 @@
 
 import asyncio
 import datetime
+import json
 import logging
 import os
 import re
@@ -34,6 +35,9 @@ import uuid
 
 from telethon import TelegramClient, events, Button
 from telethon.sessions import StringSession
+from telethon.tl import types as tl_types
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest
 from telethon.errors import (
     SessionPasswordNeededError,
     PhoneCodeInvalidError,
@@ -41,6 +45,8 @@ from telethon.errors import (
     PhoneNumberInvalidError,
     FloodWaitError,
     UsernameNotOccupiedError,
+    UserAlreadyParticipantError,
+    InviteHashExpiredError,
     RPCError,
 )
 
@@ -142,6 +148,8 @@ def init_db():
             created_at       TEXT,
             publish_count    INTEGER NOT NULL DEFAULT 0,
             last_published   TEXT,
+            message_limit    INTEGER,
+            entities_json    TEXT,
             FOREIGN KEY (channel_db_id) REFERENCES channels (id) ON DELETE CASCADE
         )
     """)
@@ -152,6 +160,30 @@ def init_db():
         cur.execute("ALTER TABLE posts ADD COLUMN last_published TEXT")
     except Exception:
         pass
+
+    # إضافة أعمدة الحد الأقصى للرسائل والإيموجي المميز (ترقية قاعدة بيانات قديمة)
+    try:
+        cur.execute("ALTER TABLE posts ADD COLUMN message_limit INTEGER")
+    except Exception:
+        pass
+
+    try:
+        cur.execute("ALTER TABLE posts ADD COLUMN entities_json TEXT")
+    except Exception:
+        pass
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS keyword_rules (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            owner_user_id  INTEGER NOT NULL,
+            account_id     INTEGER NOT NULL,
+            keyword        TEXT    NOT NULL,
+            reply_text     TEXT    NOT NULL,
+            enabled        INTEGER NOT NULL DEFAULT 1,
+            created_at     TEXT,
+            FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+        )
+    """)
 
     try:
         cur.execute("ALTER TABLE users ADD COLUMN last_seen TEXT")
@@ -375,8 +407,9 @@ def delete_account(account_id):
         "DELETE FROM posts WHERE channel_db_id IN (SELECT id FROM channels WHERE account_id=?)",
         (account_id,),
     )
-    conn.execute("DELETE FROM channels WHERE account_id=?", (account_id,))
-    conn.execute("DELETE FROM accounts WHERE id=?",         (account_id,))
+    conn.execute("DELETE FROM channels WHERE account_id=?",      (account_id,))
+    conn.execute("DELETE FROM keyword_rules WHERE account_id=?", (account_id,))
+    conn.execute("DELETE FROM accounts WHERE id=?",              (account_id,))
     conn.commit()
     conn.close()
 
@@ -384,6 +417,68 @@ def delete_account(account_id):
 def touch_account(account_id):
     conn = get_conn()
     conn.execute("UPDATE accounts SET last_used=? WHERE id=?", (_now(), account_id))
+    conn.commit()
+    conn.close()
+
+
+# ─────────────── الرد التلقائي على الكلمات (سوبرات/مجموعات) ───────────────
+
+def add_keyword_rule(owner_user_id, account_id, keyword, reply_text):
+    conn = get_conn()
+    cur = conn.execute(
+        "INSERT INTO keyword_rules (owner_user_id, account_id, keyword, reply_text, enabled, created_at) "
+        "VALUES (?,?,?,?,1,?)",
+        (owner_user_id, account_id, keyword, reply_text, _now()),
+    )
+    conn.commit()
+    new_id = cur.lastrowid
+    conn.close()
+    return new_id
+
+
+def list_keyword_rules(owner_user_id):
+    conn = get_conn()
+    rows = conn.execute(
+        """SELECT keyword_rules.*, accounts.label AS account_label
+           FROM keyword_rules JOIN accounts ON keyword_rules.account_id = accounts.id
+           WHERE keyword_rules.owner_user_id=? ORDER BY keyword_rules.id DESC""",
+        (owner_user_id,),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def get_keyword_rule(rule_id):
+    conn = get_conn()
+    row = conn.execute("SELECT * FROM keyword_rules WHERE id=?", (rule_id,)).fetchone()
+    conn.close()
+    return row
+
+
+def get_active_keyword_rules(account_id):
+    conn = get_conn()
+    rows = conn.execute(
+        "SELECT * FROM keyword_rules WHERE account_id=? AND enabled=1", (account_id,)
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def toggle_keyword_rule(rule_id):
+    row = get_keyword_rule(rule_id)
+    if not row:
+        return None
+    new_val = 0 if row["enabled"] else 1
+    conn = get_conn()
+    conn.execute("UPDATE keyword_rules SET enabled=? WHERE id=?", (new_val, rule_id))
+    conn.commit()
+    conn.close()
+    return new_val
+
+
+def delete_keyword_rule(rule_id):
+    conn = get_conn()
+    conn.execute("DELETE FROM keyword_rules WHERE id=?", (rule_id,))
     conn.commit()
     conn.close()
 
@@ -430,15 +525,18 @@ def delete_channel(channel_db_id):
 # ─────────────── المنشورات ───────────────
 
 def add_post(owner_user_id, channel_db_id, content_type, content_text, media_path,
-             schedule_type, interval_seconds, scheduled_time, next_run):
+             schedule_type, interval_seconds, scheduled_time, next_run,
+             message_limit=None, entities_json=None):
     conn = get_conn()
     cur = conn.execute(
         """INSERT INTO posts
            (owner_user_id, channel_db_id, content_type, content_text, media_path,
-            schedule_type, interval_seconds, scheduled_time, next_run, status, created_at, publish_count)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+            schedule_type, interval_seconds, scheduled_time, next_run, status, created_at, publish_count,
+            message_limit, entities_json)
+           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (owner_user_id, channel_db_id, content_type, content_text, media_path,
-         schedule_type, interval_seconds, scheduled_time, next_run, "active", _now(), 0),
+         schedule_type, interval_seconds, scheduled_time, next_run, "active", _now(), 0,
+         message_limit, entities_json),
     )
     conn.commit()
     new_id = cur.lastrowid
@@ -611,12 +709,109 @@ def global_stats():
 
 bot = TelegramClient("control_bot_session", API_ID, API_HASH)
 
-active_userbots: dict = {}   # account_id → TelegramClient
-STATE: dict = {}              # user_id → dict
+active_userbots: dict = {}     # account_id → TelegramClient
+listener_registered: set = set()  # account_id لدينا فيها مستمع الرد التلقائي مسجّل
+STATE: dict = {}                # user_id → dict
 
 
 def clear_state(user_id):
     STATE.pop(user_id, None)
+
+
+# ─────────────── حفظ/استرجاع الفورماتينغ (يحافظ على الإيموجي المميز) ───────────────
+
+def serialize_entities(entities):
+    """يحوّل عناصر Telethon (بما فيها الإيموجي المميز CustomEmoji) لنص JSON قابل للتخزين."""
+    if not entities:
+        return None
+    try:
+        return json.dumps([e.to_dict() for e in entities], default=str)
+    except Exception:
+        return None
+
+
+def deserialize_entities(entities_json):
+    """يعيد بناء عناصر Telethon الأصلية (بما فيها الإيموجي المميز) من JSON المخزّن."""
+    if not entities_json:
+        return None
+    try:
+        raw = json.loads(entities_json)
+        result = []
+        for item in raw:
+            cls_name = item.pop("_", None)
+            item.pop("CONSTRUCTOR_ID", None)
+            item.pop("SUBCLASS_OF_ID", None)
+            if not cls_name:
+                continue
+            cls = getattr(tl_types, cls_name, None)
+            if cls is None:
+                continue
+            result.append(cls(**item))
+        return result or None
+    except Exception:
+        logger.warning("⚠️ فشل استرجاع تنسيقات الرسالة (entities)")
+        return None
+
+
+# ─────────────── الانضمام التلقائي للمجموعات/القنوات الخارجية ───────────────
+
+async def ensure_joined_target(client, ref):
+    """
+    يحاول الوصول للمجموعة/القناة، وإذا كان الحساب غير عضو فيها بعد
+    (نشر تلقائي من خارج المجموعات) ينضم إليها تلقائياً قبل النشر.
+    """
+    try:
+        return await client.get_entity(ref)
+    except Exception:
+        pass
+
+    clean = ref.strip()
+    try:
+        if "joinchat" in clean or "/+" in clean:
+            invite_hash = clean.split("/")[-1].lstrip("+")
+            await client(ImportChatInviteRequest(invite_hash))
+        else:
+            username = (
+                clean.replace("https://t.me/", "")
+                     .replace("http://t.me/", "")
+                     .replace("t.me/", "")
+                     .lstrip("@")
+            )
+            await client(JoinChannelRequest(username))
+        logger.info(f"✅ انضم الحساب تلقائياً إلى {ref}")
+    except UserAlreadyParticipantError:
+        pass
+    except InviteHashExpiredError:
+        raise RuntimeError("رابط الدعوة منتهي أو غير صالح")
+    except Exception as e:
+        logger.warning(f"⚠️ فشل الانضمام التلقائي إلى {ref}: {e}")
+
+    return await client.get_entity(ref)
+
+
+# ─────────────── الرد التلقائي على الكلمات داخل السوبرات/المجموعات ───────────────
+
+def register_keyword_listener(client, account_id):
+    """يسجّل مستمعاً على حساب اليوزربوت يرد تلقائياً إذا وردت كلمة مفتاحية داخل سوبر/مجموعة."""
+    if account_id in listener_registered:
+        return
+    listener_registered.add(account_id)
+
+    @client.on(events.NewMessage(incoming=True))
+    async def _keyword_auto_reply(event):
+        try:
+            if event.out or not event.is_group:
+                return
+            text = (event.raw_text or "").strip().lower()
+            if not text:
+                return
+            rules = get_active_keyword_rules(account_id)
+            for rule in rules:
+                if rule["keyword"].strip().lower() in text:
+                    await event.reply(rule["reply_text"])
+                    break
+        except Exception:
+            logger.exception("خطأ في مستمع الرد التلقائي على الكلمات")
 
 
 async def get_userbot_client(account_row):
@@ -629,6 +824,7 @@ async def get_userbot_client(account_row):
     if not await client.is_user_authorized():
         raise RuntimeError("جلسة هذا الحساب منتهية أو غير صالحة")
     active_userbots[acc_id] = client
+    register_keyword_listener(client, acc_id)
     touch_account(acc_id)
     return client
 
@@ -659,7 +855,8 @@ def main_menu_buttons(role):
             Button.inline("⚙️ التحكم",    "menu_control"),
         ],
         [
-            Button.inline("📊 الإحصائيات", "menu_stats"),
+            Button.inline("🤖 الرد التلقائي", "menu_keywords"),
+            Button.inline("📊 الإحصائيات",   "menu_stats"),
         ],
     ]
     if role in (ROLE_SUBSCRIBER, ROLE_ADMIN):
@@ -1384,15 +1581,20 @@ async def handle_waiting_instant_content(event, st):
 
     try:
         client = await get_userbot_client(account_row)
-        target = channel["channel_ref"]
+        target = await ensure_joined_target(client, channel["channel_ref"])
+        entities = event.message.entities or None
 
         if event.message.media:
             media_path = await event.download_media(
                 file=os.path.join(MEDIA_DIR, uuid.uuid4().hex)
             )
-            await client.send_file(target, media_path, caption=event.message.text or None)
+            await client.send_file(
+                target, media_path,
+                caption=event.message.text or None,
+                formatting_entities=entities,
+            )
         elif event.raw_text:
-            await client.send_message(target, event.raw_text)
+            await client.send_message(target, event.raw_text, formatting_entities=entities)
         else:
             await event.respond("❌ نوع المحتوى غير مدعوم.", buttons=cancel_button())
             return
@@ -1429,6 +1631,7 @@ async def handle_waiting_post_content(event, st):
     media_path = None
     content_type  = "text"
     content_text  = event.raw_text
+    entities_json = serialize_entities(event.message.entities)
 
     if event.message.media:
         filename   = uuid.uuid4().hex
@@ -1442,10 +1645,11 @@ async def handle_waiting_post_content(event, st):
         return
 
     STATE[user_id].update({
-        "content_type": content_type,
-        "content_text": content_text,
-        "media_path":   media_path,
-        "action":       "waiting_schedule_choice",
+        "content_type":  content_type,
+        "content_text":  content_text,
+        "media_path":    media_path,
+        "entities_json": entities_json,
+        "action":        "waiting_schedule_choice",
     })
 
     rows = [
@@ -1495,7 +1699,43 @@ async def handle_waiting_interval(event, st):
         )
         return
     next_run = datetime.datetime.utcnow() + datetime.timedelta(seconds=seconds)
-    await _finalize_post(event, st, "interval", seconds, None, next_run)
+    STATE[event.sender_id].update({
+        "action":           "waiting_message_limit",
+        "interval_seconds": seconds,
+        "next_run_iso":      next_run.isoformat(),
+    })
+    await event.respond(
+        "🔢 *عدد الرسائل الكلي*\n━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "أرسل العدد الكلي للرسائل المطلوب نشرها في هذه المجموعة/القناة\n"
+        "(مثال: `2000`) وسيتوقف النشر تلقائياً بعد الوصول له.\n\n"
+        "أو اضغط الزر أدناه للنشر بلا نهاية.",
+        buttons=[[Button.inline("♾️ بدون حد أقصى", "post_limit_skip")]] + cancel_button(),
+    )
+
+
+async def post_limit_skip(event):
+    user_id = event.sender_id
+    st = STATE.get(user_id)
+    if not st or "next_run_iso" not in st:
+        await event.answer("انتهت الجلسة، حاول من جديد.", alert=True)
+        return
+    next_run = datetime.datetime.fromisoformat(st["next_run_iso"])
+    await _finalize_post(event, st, "interval", st["interval_seconds"], None, next_run, message_limit=None)
+
+
+async def handle_waiting_message_limit(event, st):
+    text = event.raw_text.strip()
+    if not text.isdigit() or int(text) < 1:
+        await event.respond(
+            "❌ *أدخل عدد صحيح أكبر من صفر* (مثال: `2000`)، أو استخدم زر «بدون حد أقصى».",
+            buttons=[[Button.inline("♾️ بدون حد أقصى", "post_limit_skip")]] + cancel_button(),
+        )
+        return
+    next_run = datetime.datetime.fromisoformat(st["next_run_iso"])
+    await _finalize_post(
+        event, st, "interval", st["interval_seconds"], None, next_run,
+        message_limit=int(text),
+    )
 
 
 async def handle_waiting_datetime(event, st):
@@ -1512,7 +1752,8 @@ async def handle_waiting_datetime(event, st):
     await _finalize_post(event, st, "once", None, dt.isoformat(), dt)
 
 
-async def _finalize_post(event, st, schedule_type, interval_seconds, scheduled_time, next_run):
+async def _finalize_post(event, st, schedule_type, interval_seconds, scheduled_time, next_run,
+                          message_limit=None):
     user_id = event.sender_id
     post_id = add_post(
         owner_user_id    = user_id,
@@ -1524,12 +1765,16 @@ async def _finalize_post(event, st, schedule_type, interval_seconds, scheduled_t
         interval_seconds = interval_seconds,
         scheduled_time   = scheduled_time,
         next_run         = next_run.isoformat(),
+        message_limit    = message_limit,
+        entities_json     = st.get("entities_json"),
     )
     clear_state(user_id)
     role = get_role(user_id)
 
     if schedule_type == "interval":
         sched_str = f"كل `{interval_seconds}` ثانية"
+        if message_limit:
+            sched_str += f"\n📦 حد الرسائل: `{message_limit}` رسالة ثم يتوقف تلقائياً"
     else:
         sched_str = f"بتاريخ `{next_run.strftime('%Y-%m-%d %H:%M')} UTC`"
 
@@ -1582,6 +1827,8 @@ def _post_detail_text(post):
 
     status_icons = {"active": "🟢 نشط", "paused": "⏸️ موقوف", "done": "✅ منتهي"}
     count        = post["publish_count"] if "publish_count" in post.keys() else 0
+    limit        = post["message_limit"] if "message_limit" in post.keys() else None
+    count_str    = f"`{count}/{limit}`" if limit else f"`{count}`"
 
     return (
         f"📝 *تفاصيل المنشور #{post['id']}*\n"
@@ -1590,7 +1837,7 @@ def _post_detail_text(post):
         f"🗂️ النوع     : `{post['content_type']}`\n"
         f"🗓️ الجدولة  : {sched}\n"
         f"📊 الحالة   : {status_icons.get(post['status'], post['status'])}\n"
-        f"📤 نُشر مرات: `{count}`\n"
+        f"📤 نُشر مرات: {count_str}\n"
         f"⏰ التالي   : `{post['next_run'] or '—'}`"
     )
 
@@ -1746,6 +1993,124 @@ async def control_status(event):
         f"✅ منتهية : `{done_n}`"
     )
     await event.edit(text, buttons=back_button("menu_control"))
+
+
+# ═══════════════════════════════ الرد التلقائي على الكلمات ═══════════════════════════════
+
+async def menu_keywords(event):
+    user_id = event.sender_id
+    rules   = list_keyword_rules(user_id)
+    lines = [
+        "🤖 *الرد التلقائي على الكلمات*",
+        "━━━━━━━━━━━━━━━━━━━━━━━━",
+        "يرد الحساب تلقائياً إذا وردت كلمة معيّنة (مثل «موجود») داخل أي سوبر/مجموعة.",
+        "",
+    ]
+    rows = [[Button.inline("➕ إضافة كلمة جديدة", "kw_add_pick_account")]]
+    if rules:
+        for r in rules:
+            icon = "🟢" if r["enabled"] else "🔴"
+            lines.append(f"{icon} `{r['keyword']}` — {r['account_label']}")
+            rows.append([
+                Button.inline(f"{icon} {r['keyword']}", f"kw_view:{r['id']}"),
+            ])
+    else:
+        lines.append("_لا توجد كلمات مضافة بعد._")
+    rows += back_button()
+    await event.edit("\n".join(lines), buttons=rows)
+
+
+async def kw_add_pick_account(event):
+    user_id  = event.sender_id
+    accounts = list_accounts(user_id)
+    if not accounts:
+        await event.edit("⚠️ *لا توجد حسابات*\n\nأضف حساباً أولاً.", buttons=back_button("menu_keywords"))
+        return
+    rows = [[Button.inline(f"👤 {a['label']}", f"kw_use_account:{a['id']}")] for a in accounts]
+    rows += cancel_button()
+    await event.edit("اختر الحساب الذي سيرد تلقائياً:", buttons=rows)
+
+
+async def kw_use_account(event):
+    user_id    = event.sender_id
+    account_id = int(event.data.decode().split(":")[1])
+    STATE[user_id] = {"action": "waiting_keyword_text", "account_id": account_id}
+    await event.edit(
+        "🔤 *الكلمة المفتاحية*\n━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "أرسل الكلمة التي إذا وردت داخل أي سوبر/مجموعة يرد عليها الحساب تلقائياً.\n"
+        "مثال: `موجود`",
+        buttons=cancel_button(),
+    )
+
+
+async def handle_waiting_keyword_text(event, st):
+    keyword = event.raw_text.strip()
+    if not keyword:
+        await event.respond("❌ أرسل كلمة صحيحة.", buttons=cancel_button())
+        return
+    st["keyword"] = keyword
+    st["action"]  = "waiting_keyword_reply"
+    await event.respond(
+        "💬 *نص الرد التلقائي*\n━━━━━━━━━━━━━━━━━━━━━━━━\n"
+        "أرسل النص الذي يرسله الحساب تلقائياً عند رصد الكلمة.",
+        buttons=cancel_button(),
+    )
+
+
+async def handle_waiting_keyword_reply(event, st):
+    user_id    = event.sender_id
+    reply_text = event.raw_text.strip()
+    if not reply_text:
+        await event.respond("❌ أرسل نصاً صحيحاً.", buttons=cancel_button())
+        return
+    add_keyword_rule(user_id, st["account_id"], st["keyword"], reply_text)
+    clear_state(user_id)
+    role = get_role(user_id)
+    await event.respond(
+        f"✅ *تم تفعيل الرد التلقائي!*\n"
+        f"🔤 عند ورود: `{st['keyword']}`\n"
+        f"💬 يرد بـ: {reply_text}",
+        buttons=main_menu_buttons(role),
+    )
+
+
+async def kw_view(event):
+    rule_id = int(event.data.decode().split(":")[1])
+    rule = get_keyword_rule(rule_id)
+    if not rule:
+        await event.edit("❌ غير موجود.", buttons=back_button("menu_keywords"))
+        return
+    status = "🟢 مفعّل" if rule["enabled"] else "🔴 متوقف"
+    text = (
+        f"🔤 *الكلمة:* `{rule['keyword']}`\n"
+        f"💬 *الرد:* {rule['reply_text']}\n"
+        f"📌 *الحالة:* {status}"
+    )
+    rows = [
+        [Button.inline("⏸️ إيقاف/تشغيل", f"kw_toggle:{rule_id}")],
+        [Button.inline("🗑️ حذف", f"kw_delete_confirm:{rule_id}")],
+    ] + back_button("menu_keywords")
+    await event.edit(text, buttons=rows)
+
+
+async def kw_toggle(event):
+    rule_id = int(event.data.decode().split(":")[1])
+    toggle_keyword_rule(rule_id)
+    await kw_view(event)
+
+
+async def kw_delete_confirm(event):
+    rule_id = int(event.data.decode().split(":")[1])
+    await event.edit(
+        "⚠️ حذف هذا الرد التلقائي نهائياً؟",
+        buttons=confirm_buttons(f"kw_delete:{rule_id}", "menu_keywords"),
+    )
+
+
+async def kw_delete(event):
+    rule_id = int(event.data.decode().split(":")[1])
+    delete_keyword_rule(rule_id)
+    await event.edit("🗑️ تم الحذف.", buttons=back_button("menu_keywords"))
 
 
 # ═══════════════════════════════ لوحة المالك ═══════════════════════════════
@@ -2089,6 +2454,9 @@ CALLBACK_ROUTES = {
     "broadcast_start":            broadcast_start,
     "my_vip_status":              my_vip_status,
     "vip_request":                vip_request,
+    "menu_keywords":              menu_keywords,
+    "kw_add_pick_account":        kw_add_pick_account,
+    "post_limit_skip":            post_limit_skip,
 }
 
 PREFIX_ROUTES = {
@@ -2113,6 +2481,11 @@ PREFIX_ROUTES = {
     "sub_extend:":                sub_extend,
     "sub_remove_confirm:":        sub_remove_confirm,
     "sub_remove:":                sub_remove,
+    "kw_use_account:":            kw_use_account,
+    "kw_view:":                   kw_view,
+    "kw_toggle:":                 kw_toggle,
+    "kw_delete_confirm:":         kw_delete_confirm,
+    "kw_delete:":                 kw_delete,
 }
 
 MESSAGE_STATE_ROUTES = {
@@ -2124,12 +2497,15 @@ MESSAGE_STATE_ROUTES = {
     "waiting_post_content":     handle_waiting_post_content,
     "waiting_instant_content":  handle_waiting_instant_content,
     "waiting_interval":         handle_waiting_interval,
+    "waiting_message_limit":    handle_waiting_message_limit,
     "waiting_datetime":         handle_waiting_datetime,
     "waiting_admin_id":         handle_waiting_admin_id,
     "waiting_sub_id":           handle_waiting_sub_id,
     "waiting_sub_days":         handle_waiting_sub_days,
     "waiting_broadcast_text":   handle_waiting_broadcast_text,
     "waiting_vip_days":         handle_waiting_vip_days,
+    "waiting_keyword_text":     handle_waiting_keyword_text,
+    "waiting_keyword_reply":    handle_waiting_keyword_reply,
 }
 
 
@@ -2208,15 +2584,21 @@ async def scheduler_loop():
                         raise RuntimeError("الحساب المرتبط بالقناة غير موجود")
 
                     client = await get_userbot_client(account_row)
-                    target = post["channel_ref"]
+                    # النشر التلقائي من خارج المجموعات: ينضم تلقائياً إذا لم يكن الحساب عضواً بعد
+                    target = await ensure_joined_target(client, post["channel_ref"])
+                    entities = deserialize_entities(post["entities_json"])
 
                     if post["content_type"] == "text":
-                        await client.send_message(target, post["content_text"] or "")
+                        await client.send_message(
+                            target, post["content_text"] or "",
+                            formatting_entities=entities,
+                        )
                     else:
                         await client.send_file(
                             target,
                             post["media_path"],
                             caption=post["content_text"] or None,
+                            formatting_entities=entities,
                         )
 
                     increment_publish_count(post["id"])
@@ -2231,9 +2613,15 @@ async def scheduler_loop():
                 except Exception as e:
                     logger.error(f"❌ فشل منشور #{post['id']}: {e}")
 
+                new_count = (post["publish_count"] or 0) + 1
+                limit = post["message_limit"]
                 if post["schedule_type"] == "interval" and post["interval_seconds"]:
-                    next_run = datetime.datetime.utcnow() + datetime.timedelta(seconds=post["interval_seconds"])
-                    update_next_run(post["id"], next_run.isoformat())
+                    if limit and new_count >= limit:
+                        mark_post_done(post["id"])
+                        logger.info(f"🏁 منشور #{post['id']} وصل لحد الرسائل ({limit}) وتوقف تلقائياً")
+                    else:
+                        next_run = datetime.datetime.utcnow() + datetime.timedelta(seconds=post["interval_seconds"])
+                        update_next_run(post["id"], next_run.isoformat())
                 else:
                     mark_post_done(post["id"])
 

@@ -47,3 +47,11 @@ Thumbs.db
 # Replit
 .cache/
 .local/
+
+# Python (telegram-autopost-bot)
+telegram-autopost-bot/__pycache__/
+telegram-autopost-bot/*.pyc
+telegram-autopost-bot/bot_data.db
+telegram-autopost-bot/media_files/
+telegram-autopost-bot/*.session
+telegram-autopost-bot/*.session-journal

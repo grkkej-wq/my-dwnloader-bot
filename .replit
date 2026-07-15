@@ -22,6 +22,9 @@ timeoutMs = 20000
 
 [userenv.shared]
 NIXPACKS_PROVIDER = "python"
+FLASK_ENV = "production"
+OWNER_PASSWORD_HASH = "scrypt:32768:8:1$HGfxjsBBxlYPctqn$45775d98183fce7067cebb2df344e065fc424c939a1ded8036952107954ee960fc8a1207d175d931d843fc3a6f12919a8d990480f915ff65c81270c5089cf590"
+OWNER_USERNAME = "owner_2dc5ef"
 
 [nix]
 channel = "stable-25_05"

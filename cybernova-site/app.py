@@ -65,7 +65,10 @@ BASE_HTML = """
     {% block content %}{% endblock %}
   </main>
 
-  <footer>© 2026 CyberNova — محتوى توعوي، وليس بديلًا عن استشارة أمنية متخصصة.</footer>
+  <footer>© 2026 CyberNova — محتوى توعوي، وليس بديلًا عن استشارة أمنية متخصصة.
+    ·
+    <a href="{{ url_for('owner_login') }}" style="color:var(--muted);text-decoration:none;font-size:12px;">دخول المالك</a>
+  </footer>
   <script>{{ js|safe }}</script>
 </body>
 </html>
@@ -74,12 +77,6 @@ BASE_HTML = """
 INDEX_HTML = """
 {% extends "base.html" %}
 {% block content %}
-<section style="padding-top:40px;">
-  <div class="card" style="max-width:640px;margin:0 auto;min-height:64px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;">
-    <span style="color:var(--muted);font-size:12px;font-family:var(--font-mono);">© حقوقي: he67@</span>
-    <a href="{{ url_for('owner_login') }}" class="btn ghost" style="padding:8px 16px;font-size:12px;">دخول المالك</a>
-  </div>
-</section>
 <section class="hero">
   <span class="eyebrow">// حماية رقمية بلا تعقيد</span>
   <h1>ابقَ آمنًا في <span>عالم رقمي</span> مليء بالمخاطر</h1>

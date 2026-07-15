@@ -55,3 +55,7 @@ telegram-autopost-bot/bot_data.db
 telegram-autopost-bot/media_files/
 telegram-autopost-bot/*.session
 telegram-autopost-bot/*.session-journal
+
+# Python (cybernova-site)
+cybernova-site/__pycache__/
+cybernova-site/*.pyc
